@@ -15,7 +15,10 @@
 #        DJINI_SOURCE_LLM_BASE_URL (Variable) e.g. https://openrouter.ai/api/v1
 #        DJINI_SOURCE_LLM_KEY      (Secret)   key for that endpoint
 #        DJINI_SOURCE_LLM_MODEL    (Variable) e.g. qwen/qwen3.8-flash
-#   3. For your own app, point the "Build APK" step at your build.
+#   3. For fix pull requests + issues on quick-source runs, install the djini GitHub
+#      App on this repository (djini shows the link on the scan page). Private repos
+#      are cloned through the app — no token needed.
+#   4. For your own app, point the "Build APK" step at your build.
 # ─────────────────────────────────────────────────────────────────────────────
 name: Djini.AI Security Scan (Android)
 
@@ -32,7 +35,7 @@ on:
         type: choice
         default: quick-source
         options:
-          - quick-source   # fast AI source scan (MASVS/MASWE) on the source tree
+          - quick-source   # fast AI source scan (MASVS/MASWE): djini clones THIS repo at the commit, proposes fixes, opens issues + PRs
           - full           # full binary scan (decompile + dynamic) of the built app
       fail_on:
         description: "Fail the build at/above this severity"
@@ -44,7 +47,7 @@ on:
         type: boolean
         default: false
       create_issues:
-        description: "Open a GitHub issue per finding (fallback when Code Scanning is unavailable)"
+        description: "Open issues from this workflow with gh (fallback only — djini already opens issues + fix PRs itself when its GitHub App is installed)"
         type: boolean
         default: false
 
@@ -120,12 +123,18 @@ jobs:
           SOURCE_LLM_MODEL: ${{ vars.DJINI_SOURCE_LLM_MODEL }}
         run: |
           chmod +x .github/scripts/djini-scan.sh
-          # scan_type: quick-source (default) passes the source tree for the fast
-          # AI source scan; 'full' omits it and runs the binary scan.
+          # scan_type: quick-source (default) has djini clone THIS repository at the
+          # commit being built (--repo-url/--ref) and run the fast AI source scan. Every
+          # finding gets a proposed fix; with the djini GitHub App installed on the
+          # repo, djini opens one issue + one pull request per finding (push runs).
+          # On pull_request events we pass --no-pull-requests so a feature-branch
+          # scan only reports. 'full' runs the binary scan of the built app instead.
+          # Prefer scanning a checked-out tree without the app? Use --source <dir>.
           .github/scripts/djini-scan.sh \
             --file "${{ steps.build.outputs.artifact }}" \
             --fail-on "${{ inputs.fail_on || 'high' }}" \
-            ${{ (inputs.scan_type != 'full') && '--source sample-app-android' || '' }} \
+            ${{ (inputs.scan_type != 'full') && format('--repo-url {0}/{1} --ref {2}', github.server_url, github.repository, github.sha) || '' }} \
+            ${{ (inputs.scan_type != 'full' && github.event_name == 'pull_request') && '--no-pull-requests' || '' }} \
             ${{ (inputs.deep_scan && '--deep-scan') || '' }} \
             --output "djini-report.pdf" \
             --findings "djini-findings.json" \

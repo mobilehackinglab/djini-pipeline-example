@@ -44,7 +44,7 @@ on:
         type: boolean
         default: false
       create_issues:
-        description: "Open a GitHub issue per finding (fallback when Code Scanning is unavailable)"
+        description: "Open issues from this workflow with gh (fallback only — djini already opens issues + fix PRs itself when its GitHub App is installed)"
         type: boolean
         default: false
 
@@ -92,12 +92,16 @@ jobs:
           SOURCE_LLM_MODEL: ${{ vars.DJINI_SOURCE_LLM_MODEL }}
         run: |
           chmod +x .github/scripts/djini-scan.sh
-          # quick-source scans the Objective-C source (sample-app-ios);
-          # 'full' omits --source and runs the binary scan of the .ipa.
+          # quick-source has djini clone THIS repository at the commit being built
+          # (--repo-url/--ref): fast AI source scan, a proposed fix per finding and,
+          # with the djini GitHub App installed, one issue + PR per finding (push
+          # runs; --no-pull-requests on pull_request events). 'full' runs the
+          # binary scan of the .ipa. Use --source <dir> to upload a tree instead.
           .github/scripts/djini-scan.sh \
             --file "${{ steps.build.outputs.artifact }}" \
             --fail-on "${{ inputs.fail_on || 'high' }}" \
-            ${{ (inputs.scan_type != 'full') && '--source sample-app-ios' || '' }} \
+            ${{ (inputs.scan_type != 'full') && format('--repo-url {0}/{1} --ref {2}', github.server_url, github.repository, github.sha) || '' }} \
+            ${{ (inputs.scan_type != 'full' && github.event_name == 'pull_request') && '--no-pull-requests' || '' }} \
             ${{ (inputs.deep_scan && '--deep-scan') || '' }} \
             --output "djini-report.pdf" \
             --findings "djini-findings.json" \

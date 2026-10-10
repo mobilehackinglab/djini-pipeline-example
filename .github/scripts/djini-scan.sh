@@ -22,16 +22,31 @@
 #                 [--output report.pdf] [--findings findings.json] [--sarif results.sarif] \
 #                 [--skip-tls-verify] [--verbose]
 #
-# AI source scan (--source) is BYOK-only: it runs on YOUR OpenAI-compatible model.
+# AI source scan — two ways to hand djini the source:
+#   --repo-url URL [--ref SHA]   djini clones the repository itself at that commit.
+#                                This is the mode that enables FIX PULL REQUESTS and
+#                                ISSUES: djini proposes a fix for every finding and
+#                                (when the djini GitHub App is installed on the repo)
+#                                opens one issue + one PR per finding. Private
+#                                github.com repos work through the app — no token.
+#   --source DIR                 zip the checked-out tree and upload it. Findings +
+#                                a downloadable patch only (no repo to open PRs on).
+#   --no-pull-requests / --no-issues  keep djini from opening PRs / issues for this
+#                                scan (the workflow passes --no-pull-requests on
+#                                pull_request events so a feature-branch scan doesn't
+#                                open fix PRs against the default branch).
+#
+# The AI source scan is BYOK-only: it runs on YOUR OpenAI-compatible model.
 # Either configure one once in djini (Settings -> BYOK), or pass it here and the
 # script registers it on this API key's account before scanning:
-#   djini-scan.sh --source ./app-src --api-key sk-... --base-url https://app.djini.ai \
+#   djini-scan.sh --repo-url https://github.com/org/app --ref "$GITHUB_SHA" \
+#                 --api-key sk-... --base-url https://app.djini.ai \
 #                 --source-llm-base-url https://openrouter.ai/api/v1 \
 #                 --source-llm-key sk-or-... --source-llm-model qwen/qwen3.8-flash
 #
 # Every flag also has an env var fallback (handy for CI secrets):
 #   API_KEY, BASE_URL, FAIL_ON, DEEP_SCAN, INTERVAL, TIMEOUT, OUTPUT, FINDINGS_JSON,
-#   SARIF_OUT, SKIP_TLS_VERIFY, VERBOSE,
+#   SARIF_OUT, SKIP_TLS_VERIFY, VERBOSE, REPO_URL, REPO_REF, NO_PULL_REQUESTS, NO_ISSUES,
 #   SOURCE_LLM_BASE_URL, SOURCE_LLM_KEY, SOURCE_LLM_MODEL
 #
 set -euo pipefail
@@ -47,7 +62,11 @@ TIMEOUT="${TIMEOUT:-5400}"        # give up after this many seconds (0 = no limi
 OUTPUT="${OUTPUT:-}"              # PDF report path
 FINDINGS_JSON="${FINDINGS_JSON:-}"   # findings JSON path
 SARIF_OUT="${SARIF_OUT:-}"       # SARIF report path (for GitHub Code Scanning)
-SOURCE_DIR="${SOURCE_DIR:-}"     # if set: run the fast AI source scan on this source tree
+SOURCE_DIR="${SOURCE_DIR:-}"     # if set: zip this tree and run the AI source scan on it
+REPO_URL="${REPO_URL:-}"         # if set: djini clones this repo (at REPO_REF) and runs the AI source scan
+REPO_REF="${REPO_REF:-}"         # branch / tag / commit sha to scan (default: default branch)
+NO_PULL_REQUESTS="${NO_PULL_REQUESTS:-}"  # non-empty => djini does not open fix PRs for this scan
+NO_ISSUES="${NO_ISSUES:-}"                # non-empty => djini does not open issues for this scan
 # AI source scan is BYOK-only. When these are set, the script registers this
 # OpenAI-compatible model on the API key's account (Settings -> BYOK) before scanning.
 SOURCE_LLM_BASE_URL="${SOURCE_LLM_BASE_URL:-}"  # e.g. https://openrouter.ai/api/v1
@@ -86,6 +105,10 @@ while [[ $# -gt 0 ]]; do
     --findings)         FINDINGS_JSON="$2";   shift 2;;
     --sarif)            SARIF_OUT="$2";       shift 2;;
     --source)           SOURCE_DIR="$2";      shift 2;;
+    --repo-url)         REPO_URL="$2";        shift 2;;
+    --ref)              REPO_REF="$2";        shift 2;;
+    --no-pull-requests) NO_PULL_REQUESTS=1;   shift;;
+    --no-issues)        NO_ISSUES=1;          shift;;
     --source-llm-base-url) SOURCE_LLM_BASE_URL="$2"; shift 2;;
     --source-llm-key)      SOURCE_LLM_KEY="$2";      shift 2;;
     --source-llm-model)    SOURCE_LLM_MODEL="$2";    shift 2;;
@@ -103,7 +126,11 @@ command -v curl >/dev/null 2>&1 || die "'curl' is required but not installed"
 command -v jq   >/dev/null 2>&1 || die "'jq' is required but not installed"
 [[ -n "$API_KEY"  ]] || die "No API key provided. Use --api-key or set API_KEY"
 [[ -n "$BASE_URL" ]] || die "No base URL provided. Use --base-url or set BASE_URL"
-if [[ -n "$SOURCE_DIR" ]]; then
+if [[ -n "$REPO_URL" && -n "$SOURCE_DIR" ]]; then
+  die "Use either --repo-url or --source, not both"
+elif [[ -n "$REPO_URL" ]]; then
+  : # Source-only scan from the repository URL: djini clones it, no binary needed.
+elif [[ -n "$SOURCE_DIR" ]]; then
   # Source-only scan: no binary needed.
   [[ -d "$SOURCE_DIR" ]] || die "Source dir not found: $SOURCE_DIR"
   command -v zip >/dev/null 2>&1 || die "'zip' is required for --source"
@@ -130,23 +157,37 @@ AUTH=(-H "Authorization: Bearer $API_KEY")
 APP_VERSION=""
 
 # ── 1. create project + start scan ───────────────────────────────────────────
-if [[ -n "$SOURCE_DIR" ]]; then
+SOURCE_SCAN=""
+[[ -n "$SOURCE_DIR" || -n "$REPO_URL" ]] && SOURCE_SCAN=1
+if [[ -n "$SOURCE_SCAN" ]]; then
   # ── Source-only fast path ──────────────────────────────────────────────────
-  # No binary upload/decompile: create the project straight from the source zip,
-  # then run the AI source scan (MASVS swarm). Avoids the slow /upload path.
+  # No binary upload/decompile: create the project from the repository URL (djini
+  # clones it at --ref) or from a source zip, then run the AI source scan (MASVS
+  # swarm). Avoids the slow /upload path.
   header "Source"
-  SRC_ZIP="$(mktemp -t djini-src-XXXX).zip"
-  echo "  Packaging $SOURCE_DIR ..."
-  ( cd "$SOURCE_DIR" && zip -qr "$SRC_ZIP" . \
-      -x '*/build/*' '*/.gradle/*' '*/.git/*' '*/node_modules/*' '*/Pods/*' '*.apk' '*.aab' '*.ipa' )
+  if [[ -n "$REPO_URL" ]]; then
+    echo "  Asking $BASE_URL to clone $REPO_URL${REPO_REF:+ @ $REPO_REF} ..."
+    CLONE_BODY=$(jq -nc --arg url "$REPO_URL" --arg ref "$REPO_REF" \
+      '{gitRepositoryUrl: $url} + (if $ref != "" then {gitRef: $ref} else {} end)')
+    UPLOAD_RESP=$(curl "${CURL_OPTS[@]}" "${AUTH[@]}" \
+      -X POST -H "Content-Type: application/json" -d "$CLONE_BODY" \
+      "${BASE_URL}/api/dashboard/scans/clone-source") || die "Repository clone request failed (private repo? install the djini GitHub App on it)"
+    ERROR=$(echo "$UPLOAD_RESP" | jq -r '.error // empty')
+    [[ -n "$ERROR" ]] && die "Repository clone failed: $ERROR"
+  else
+    SRC_ZIP="$(mktemp -t djini-src-XXXX).zip"
+    echo "  Packaging $SOURCE_DIR ..."
+    ( cd "$SOURCE_DIR" && zip -qr "$SRC_ZIP" . \
+        -x '*/build/*' '*/.gradle/*' '*/.git/*' '*/node_modules/*' '*/Pods/*' '*.apk' '*.aab' '*.ipa' )
 
-  echo "  Uploading source to $BASE_URL ..."
-  UPLOAD_RESP=$(curl "${CURL_OPTS[@]}" "${AUTH[@]}" \
-    -F "file=@$SRC_ZIP" \
-    "${BASE_URL}/api/dashboard/scans/upload-source") || die "Source upload failed"
-  rm -f "$SRC_ZIP"
-  ERROR=$(echo "$UPLOAD_RESP" | jq -r '.error // empty')
-  [[ -n "$ERROR" ]] && die "Source upload failed: $ERROR"
+    echo "  Uploading source to $BASE_URL ..."
+    UPLOAD_RESP=$(curl "${CURL_OPTS[@]}" "${AUTH[@]}" \
+      -F "file=@$SRC_ZIP" \
+      "${BASE_URL}/api/dashboard/scans/upload-source") || die "Source upload failed"
+    rm -f "$SRC_ZIP"
+    ERROR=$(echo "$UPLOAD_RESP" | jq -r '.error // empty')
+    [[ -n "$ERROR" ]] && die "Source upload failed: $ERROR"
+  fi
   PROJECT_NAME=$(echo "$UPLOAD_RESP" | jq -r '.projectName // empty')
   [[ -n "$PROJECT_NAME" ]] || die "Could not parse projectName from response: $UPLOAD_RESP"
   APP_NAME=$(echo "$UPLOAD_RESP" | jq -r '.appName // "unknown"')
@@ -178,8 +219,14 @@ if [[ -n "$SOURCE_DIR" ]]; then
 
   header "AI source scan"
   echo "  Starting AI source scan (MASVS swarm) for $PROJECT_NAME ..."
+  # Fix pull requests / issues are only possible for repository-URL projects; the
+  # flags let a pull_request run report without opening PRs against the default branch.
+  SS_BODY=$(jq -nc --argjson prs "$([[ -n "$NO_PULL_REQUESTS" ]] && echo false || echo true)" \
+                  --argjson iss "$([[ -n "$NO_ISSUES" ]] && echo false || echo true)" \
+                  '{pullRequests: $prs, issues: $iss}')
+  [[ -n "$REPO_URL" ]] && echo "  Fix pull requests: $([[ -n "$NO_PULL_REQUESTS" ]] && echo off || echo on)   Issues: $([[ -n "$NO_ISSUES" ]] && echo off || echo on)"
   SS_RESP=$(curl "${CURL_OPTS[@]}" "${AUTH[@]}" \
-    -X POST -H "Content-Type: application/json" -d '{}' \
+    -X POST -H "Content-Type: application/json" -d "$SS_BODY" \
     "${BASE_URL}/api/dashboard/scans/${PROJECT_NAME}/source-scan") || die "source-scan request failed"
   SS_CODE=$(echo "$SS_RESP" | jq -r '.code // empty')
   SS_ERROR=$(echo "$SS_RESP" | jq -r '.error // empty')
@@ -311,7 +358,7 @@ REPORT_URL="${BASE_URL}/dashboard/scans/${PROJECT_NAME}/report"
 VER_SUFFIX=""
 [[ -n "$APP_VERSION" && "$APP_VERSION" != "?" ]] && VER_SUFFIX=" v$APP_VERSION"
 SCAN_TYPE_LABEL="Full Binary Scan"
-[[ -n "$SOURCE_DIR" ]] && SCAN_TYPE_LABEL="AI Source Code Scan"
+[[ -n "$SOURCE_SCAN" ]] && SCAN_TYPE_LABEL="AI Source Code Scan"
 DJINI_LOGO='<img src="https://app.djini.ai/static/img/logo/Djini.svg" alt="Djini" height="40" align="absmiddle">'
 summary "## $DJINI_LOGO Djini.AI Security Scan — \`$APP_NAME\`$VER_SUFFIX"
 summary ""
@@ -359,6 +406,49 @@ if [[ -f "$SARIF_OUT" && "$TOTAL" -gt 0 ]]; then
     done <<< "$ROWS"
     summary ""
   fi
+fi
+
+# ── Fixes: pull requests + issues djini opened (repository-URL source scans) ──
+if [[ -n "$SOURCE_SCAN" ]]; then
+  FIXES_JSON="$(mktemp -t djini-fixes-XXXX).json"
+  if curl "${CURL_OPTS[@]}" "${AUTH[@]}" -o "$FIXES_JSON" \
+       "${BASE_URL}/api/dashboard/scans/${PROJECT_NAME}/source-scan/fixes" 2>/dev/null; then
+    N_EDITS=$(jq -r '(.edits // []) | length' "$FIXES_JSON")
+    N_PRS=$(jq -r '[(.prs // {})[] | select(.state=="opened")] | length' "$FIXES_JSON")
+    N_ISSUES=$(jq -r '(.issues // {}) | length' "$FIXES_JSON")
+    PR_STATE=$(jq -r '.pr.state // ""' "$FIXES_JSON")
+    emit_output "fix_edits" "$N_EDITS"; emit_output "pull_requests" "$N_PRS"; emit_output "issues" "$N_ISSUES"
+    header "Fixes"
+    echo "  Proposed edits: $N_EDITS   Pull requests opened: $N_PRS   Issues opened: $N_ISSUES"
+    if [[ "$N_EDITS" -gt 0 || "$N_ISSUES" -gt 0 ]]; then
+      summary "### Fixes"
+      summary ""
+      summary "**$N_EDITS** proposed code edit(s) · **$N_PRS** pull request(s) · **$N_ISSUES** issue(s) opened by djini"
+      summary ""
+      jq -r '
+        (.groups // []) as $g | (.prs // {}) as $p | (.issues // {}) as $i
+        | $g[] | select($p[.key] != null and $p[.key].state == "opened")
+        | "- [" + .title + (if (.finding_ids|length) > 1 then " (+" + ((.finding_ids|length)-1|tostring) + " related)" else "" end) + "](" + $p[.key].url + ")"
+          + (if $i[.key] != null then " · [issue #" + ($i[.key].number|tostring) + "](" + $i[.key].url + ")" else "" end)
+      ' "$FIXES_JSON" | while read -r line; do summary "$line"; done
+      case "$PR_STATE" in
+        not_installed)
+          INSTALL=$(jq -r '.pr.install_url // .capability.installUrl // ""' "$FIXES_JSON")
+          summary ""
+          summary "> ℹ️ Fix pull requests need the **djini GitHub App** on this repository${INSTALL:+ — [install it]($INSTALL)}. Until then, download the patch from the scan page.";;
+        unavailable)
+          summary ""
+          summary "> ℹ️ Pull requests need a repository-URL scan (\`--repo-url\`); this run used a source zip, so fixes are available as a patch on the scan page.";;
+        disabled)
+          summary ""
+          summary "> ℹ️ Fix pull requests were not opened for this run (\`--no-pull-requests\`). Approve the fixes on the scan page to open them.";;
+      esac
+      ISSUE_ERR=$(jq -r '.issue_error // ""' "$FIXES_JSON")
+      [[ -n "$ISSUE_ERR" ]] && { summary ""; summary "> ⚠️ Issues could not be created: $ISSUE_ERR"; }
+      summary ""
+    fi
+  fi
+  rm -f "$FIXES_JSON"
 fi
 
 DETAILS_URL="${BASE_URL}/dashboard/scans/${PROJECT_NAME}"

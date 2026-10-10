@@ -43,15 +43,20 @@ severity gate, SARIF upload, build artifacts, and a GitHub job summary.
 
 ## What it does
 
-1. **Build** your app into a single artifact (`.apk` / `.aab` / `.ipa`).
-2. **Upload** it to djini — `POST /api/dashboard/upload`.
-3. **Start** the scan — `POST /api/dashboard/scans/<project>/process` (and, optionally, `.../deep-scan`).
+1. **Build** your app into a single artifact (`.apk` / `.aab` / `.ipa`) — `full` scans only;
+   `quick-source` scans the repository itself.
+2. **Upload** it to djini — `POST /api/dashboard/upload` (`quick-source`: `POST
+   /api/dashboard/scans/clone-source` with the repository URL + commit instead).
+3. **Start** the scan — `POST /api/dashboard/scans/<project>/process` (and, optionally, `.../deep-scan`);
+   `quick-source`: `POST /api/dashboard/scans/<project>/source-scan`.
 4. **Poll** until it finishes — `GET /api/dashboard/scans/<project>/status`.
 5. **Pull findings** — `GET /api/dashboard/scans/<project>/findings` (JSON severity counts).
 6. **Download SARIF** — `GET /api/dashboard/scans/<project>/sarif` — and upload it to
    **GitHub Code Scanning** so findings show up as PR annotations and in the Security tab.
 7. **Download** the PDF report and upload it (plus findings JSON + SARIF) as a build artifact.
 8. **Gate** the build: exit non-zero when findings meet/exceed `--fail-on`.
+9. `quick-source` only: **list the fixes** — `GET /api/dashboard/scans/<project>/source-scan/fixes` —
+   the proposed edits and the issues + pull requests djini opened (see below).
 
 Every request authenticates with a bearer **API key**, so nothing here needs your
 console login.
@@ -94,13 +99,41 @@ The workflow has a `scan_type` picker (in **Run workflow**, or edit its default)
 | `full` | the full binary scan (decompile + static + dynamic) of the built app | slow | release / nightly |
 
 On `push`/`pull_request` (no inputs) the default `quick-source` applies. Under the
-hood the script picks the mode from a single flag: `--source <dir>` runs the quick
-source scan (it sends that tree to djini and triggers the source scan); omit it for
-the full binary scan. `--deep-scan` only applies to `full`.
+hood the script picks the mode from its flags: `--repo-url <url> --ref <sha>` makes
+djini clone **this repository at the commit being built** and run the source scan;
+`--source <dir>` uploads a checked-out tree instead; omit both for the full binary
+scan. `--deep-scan` only applies to `full`.
 
-Both modes still build + upload the app so djini has the artifact; `quick-source`
-additionally sends the source tree (`sample-app-android/`) and scans that instead of
-decompiling.
+`quick-source` needs no build at all — djini works from the repository. The bundled
+workflows still provide the APK/IPA for `full` runs.
+
+### Fix pull requests and issues (quick-source)
+
+Every finding of the source scan comes with a **proposed code fix**, shown as a diff
+on the scan page. When the repository is scanned by URL (the default above) **and the
+djini GitHub App is installed on it**, djini also:
+
+- opens **one GitHub issue per finding** (or per small group of related findings) with
+  severity, CWE, locations and remediation, and
+- opens **one pull request per finding/group** whose description says `Fixes #<issue>`,
+  so merging the PR closes the issue. Each PR touches only its own files and merges on
+  its own.
+
+Install the app once per repository — djini shows the install link on the scan page
+when it is missing. **Private repositories** are cloned through the app, so no personal
+token has to be stored anywhere.
+
+| Event | What djini opens |
+|-------|------------------|
+| `push` to a branch / `workflow_dispatch` | issues **and** fix pull requests against the default branch |
+| `pull_request` | issues only (`--no-pull-requests`) — a feature-branch scan should not open fix PRs against `main` |
+
+Flags: `--no-pull-requests` / `--no-issues` turn either off for a run. The job summary
+lists the PRs and issues djini opened, and the step outputs `pull_requests`, `issues`
+and `fix_edits` carry the counts. Without the app (or with `--source <dir>`) the fixes
+are still there as a downloadable patch on the scan page. The old `create_issues`
+input (issues opened by this workflow with `gh`) remains as a fallback for setups
+without the app — don't enable both or you get duplicate issues.
 
 ### AI source scan needs your own model (BYOK)
 
