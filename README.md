@@ -54,6 +54,8 @@ severity gate, SARIF upload, build artifacts, and a GitHub job summary.
 6. **Download SARIF** — `GET /api/dashboard/scans/<project>/sarif` — and upload it to
    **GitHub Code Scanning** so findings show up as PR annotations and in the Security tab.
 7. **Download** the PDF report and upload it (plus findings JSON + SARIF) as a build artifact.
+   `quick-source` also downloads the **SBOM** — `GET /api/dashboard/scans/<project>/source-scan/sbom?download=true`
+   (CycloneDX 1.5) — into the same artifact.
 8. **Gate** the build: exit non-zero when findings meet/exceed `--fail-on`.
 9. `quick-source` only: **list the fixes** — `GET /api/dashboard/scans/<project>/source-scan/fixes` —
    the proposed edits and the issues + pull requests djini opened (see below).
@@ -111,7 +113,7 @@ workflows still provide the APK/IPA for `full` runs.
 
 Every finding of the source scan comes with a **proposed code fix**, shown as a diff
 on the scan page. When the repository is scanned by URL (the default above) **and the
-djini GitHub App is installed on it**, djini also:
+[djini GitHub App](https://github.com/apps/djini-ai-scanner) is installed on it**, djini also:
 
 - opens **one GitHub issue per finding** (or per small group of related findings) with
   severity, CWE, locations and remediation, and
@@ -119,8 +121,12 @@ djini GitHub App is installed on it**, djini also:
   so merging the PR closes the issue. Each PR touches only its own files and merges on
   its own.
 
-Install the app once per repository — djini shows the install link on the scan page
-when it is missing. **Private repositories** are cloned through the app, so no personal
+Install the app once per repository from
+[github.com/apps/djini-ai-scanner](https://github.com/apps/djini-ai-scanner) (djini also
+shows the install link on the scan page when it is missing). The app does **not**
+start scans itself — it only clones the repo, pushes `djini/…` fix branches and opens
+issues/PRs. Scans are still started by this workflow (or manually in djini), so you
+need both. It never pushes to the default branch or merges anything. **Private repositories** are cloned through the app, so no personal
 token has to be stored anywhere.
 
 | Event | What djini opens |
@@ -128,12 +134,29 @@ token has to be stored anywhere.
 | `push` to a branch / `workflow_dispatch` | issues **and** fix pull requests against the default branch |
 | `pull_request` | issues only (`--no-pull-requests`) — a feature-branch scan should not open fix PRs against `main` |
 
+djini's own fix PRs (branches `djini/…`, opened by a `[bot]` account) are skipped by
+the job's `if:` guard. They come from the GitHub App rather than `GITHUB_TOKEN`, so
+GitHub does fire `pull_request` for them. Without the guard, every fix PR would
+trigger another scan.
+
 Flags: `--no-pull-requests` / `--no-issues` turn either off for a run. The job summary
 lists the PRs and issues djini opened, and the step outputs `pull_requests`, `issues`
 and `fix_edits` carry the counts. Without the app (or with `--source <dir>`) the fixes
 are still there as a downloadable patch on the scan page. The old `create_issues`
 input (issues opened by this workflow with `gh`) remains as a fallback for setups
 without the app — don't enable both or you get duplicate issues.
+
+### Dependency scan (SBOM)
+
+Every `quick-source` scan also inventories the app's dependencies (`build.gradle(.kts)`,
+`libs.versions.toml`, `gradle.lockfile`, `Podfile.lock`, `Package.resolved`,
+`pubspec.lock`, `package-lock.json`) and checks each pinned version against
+[OSV.dev](https://osv.dev). Vulnerable dependencies become regular findings
+(MASWE-0044, *Dependencies with Known Vulnerabilities*), so they appear in SARIF and
+count towards `--fail-on`. The job summary shows a **Dependencies (SBOM)** line, and
+the CycloneDX 1.5 file is saved as `djini-sbom.cdx.json` in the `djini-report` artifact
+(`--sbom <file>` to change the path). Projects without a supported manifest simply get
+no SBOM. CocoaPods components are listed but not looked up on OSV.
 
 ### AI source scan needs your own model (BYOK)
 
@@ -155,8 +178,10 @@ message. You have two options:
   | `DJINI_SOURCE_LLM_MODEL` | Variable | `qwen/qwen3.8-flash` |
 
   On the CLI these map to `--source-llm-base-url` / `--source-llm-key` /
-  `--source-llm-model` (or the `SOURCE_LLM_*` env vars). `full` scans don't need any
-  of this.
+  `--source-llm-model` (or the `SOURCE_LLM_*` env vars). The key is **required**
+  whenever the base URL / model are set — a blank key would overwrite a working BYOK
+  key on the account, so the script refuses to run. For a keyless endpoint set it to
+  the literal `not-needed`. `full` scans don't need any of this.
 
 ## Tuning the gate
 
@@ -200,7 +225,8 @@ Run `.github/scripts/djini-scan.sh --help` for all flags. Requires `curl` and `j
 
 The `Run djini scan` step exposes these outputs (usable in later steps, e.g. to
 comment on a PR): `project`, `app_name`, `status`, `critical`, `high`, `medium`,
-`low`, `informational`, `total`, `report`, `sarif`.
+`low`, `informational`, `total`, `report`, `sarif`; for `quick-source` also
+`fix_edits`, `pull_requests`, `issues`, `sbom`, `sbom_components`, `sbom_vulnerable`.
 
 ## Notes
 

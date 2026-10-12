@@ -20,6 +20,7 @@
 #   djini-scan.sh --file app.apk --api-key sk-... --base-url https://app.djini.ai \
 #                 [--fail-on high] [--deep-scan] [--interval 60] [--timeout 5400] \
 #                 [--output report.pdf] [--findings findings.json] [--sarif results.sarif] \
+#                 [--sbom sbom.cdx.json] \
 #                 [--skip-tls-verify] [--verbose]
 #
 # AI source scan — two ways to hand djini the source:
@@ -35,6 +36,10 @@
 #                                scan (the workflow passes --no-pull-requests on
 #                                pull_request events so a feature-branch scan doesn't
 #                                open fix PRs against the default branch).
+#   --sbom FILE                  where to save the CycloneDX 1.5 SBOM of the source
+#                                scan's dependency scan (default djini-sbom.cdx.json).
+#                                Vulnerable dependencies are already regular findings
+#                                (MASWE-0044) and count towards --fail-on.
 #
 # The AI source scan is BYOK-only: it runs on YOUR OpenAI-compatible model.
 # Either configure one once in djini (Settings -> BYOK), or pass it here and the
@@ -62,6 +67,7 @@ TIMEOUT="${TIMEOUT:-5400}"        # give up after this many seconds (0 = no limi
 OUTPUT="${OUTPUT:-}"              # PDF report path
 FINDINGS_JSON="${FINDINGS_JSON:-}"   # findings JSON path
 SARIF_OUT="${SARIF_OUT:-}"       # SARIF report path (for GitHub Code Scanning)
+SBOM_OUT="${SBOM_OUT:-}"         # CycloneDX SBOM path (source scans only)
 SOURCE_DIR="${SOURCE_DIR:-}"     # if set: zip this tree and run the AI source scan on it
 REPO_URL="${REPO_URL:-}"         # if set: djini clones this repo (at REPO_REF) and runs the AI source scan
 REPO_REF="${REPO_REF:-}"         # branch / tag / commit sha to scan (default: default branch)
@@ -70,7 +76,7 @@ NO_ISSUES="${NO_ISSUES:-}"                # non-empty => djini does not open iss
 # AI source scan is BYOK-only. When these are set, the script registers this
 # OpenAI-compatible model on the API key's account (Settings -> BYOK) before scanning.
 SOURCE_LLM_BASE_URL="${SOURCE_LLM_BASE_URL:-}"  # e.g. https://openrouter.ai/api/v1
-SOURCE_LLM_KEY="${SOURCE_LLM_KEY:-}"            # key for that endpoint (blank => "not-needed")
+SOURCE_LLM_KEY="${SOURCE_LLM_KEY:-}"            # key for that endpoint (REQUIRED when configuring; literal "not-needed" for keyless endpoints)
 SOURCE_LLM_MODEL="${SOURCE_LLM_MODEL:-}"        # e.g. qwen/qwen3.8-flash
 SKIP_TLS_VERIFY="${SKIP_TLS_VERIFY:-}"
 VERBOSE="${VERBOSE:-}"
@@ -104,6 +110,7 @@ while [[ $# -gt 0 ]]; do
     -o|--output)        OUTPUT="$2";          shift 2;;
     --findings)         FINDINGS_JSON="$2";   shift 2;;
     --sarif)            SARIF_OUT="$2";       shift 2;;
+    --sbom)             SBOM_OUT="$2";        shift 2;;
     --source)           SOURCE_DIR="$2";      shift 2;;
     --repo-url)         REPO_URL="$2";        shift 2;;
     --ref)              REPO_REF="$2";        shift 2;;
@@ -204,10 +211,14 @@ if [[ -n "$SOURCE_SCAN" ]]; then
   if [[ -n "$SOURCE_LLM_BASE_URL" || -n "$SOURCE_LLM_KEY" || -n "$SOURCE_LLM_MODEL" ]]; then
     [[ -n "$SOURCE_LLM_BASE_URL" ]] || die "--source-llm-base-url (or SOURCE_LLM_BASE_URL) is required to configure the source-scan model"
     [[ -n "$SOURCE_LLM_MODEL"    ]] || die "--source-llm-model (or SOURCE_LLM_MODEL) is required to configure the source-scan model"
+    # A blank key used to be registered as the placeholder "not-needed", which
+    # OVERWROTE a working BYOK key on the account and made every model call fail with
+    # 401 "User not found". Require an explicit value; keyless endpoints pass it literally.
+    [[ -n "$SOURCE_LLM_KEY" ]] || die "--source-llm-key (or the DJINI_SOURCE_LLM_KEY secret) is required when configuring the source-scan model. For a keyless endpoint pass --source-llm-key not-needed explicitly."
     header "Configure AI model (BYOK)"
     echo "  Registering OpenAI-compatible model '$SOURCE_LLM_MODEL' for the AI source scan ..."
     BYOK_PAYLOAD=$(jq -n \
-      --arg base "$SOURCE_LLM_BASE_URL" --arg key "${SOURCE_LLM_KEY:-not-needed}" --arg model "$SOURCE_LLM_MODEL" \
+      --arg base "$SOURCE_LLM_BASE_URL" --arg key "$SOURCE_LLM_KEY" --arg model "$SOURCE_LLM_MODEL" \
       '{providers:[{provider:"openai_compatible", baseUrl:$base, key:$key, model:$model}]}')
     BYOK_RESP=$(curl "${CURL_OPTS[@]}" "${AUTH[@]}" \
       -X PUT -H "Content-Type: application/json" -d "$BYOK_PAYLOAD" \
@@ -340,6 +351,25 @@ else
   echo "  Note: no SARIF available for this scan (older djini instance or no static findings)."
 fi
 
+# ── 5b. download SBOM (dependency scan of the AI source scan) ───────────────
+SBOM_TOTAL=""
+if [[ -n "$SOURCE_SCAN" ]]; then
+  header "SBOM"
+  SBOM_OUT="${SBOM_OUT:-djini-sbom.cdx.json}"
+  mkdir -p "$(dirname "$SBOM_OUT")"
+  if curl "${CURL_OPTS[@]}" "${AUTH[@]}" -o "$SBOM_OUT" \
+       "${BASE_URL}/api/dashboard/scans/${PROJECT_NAME}/source-scan/sbom?download=true" 2>/dev/null; then
+    SBOM_TOTAL=$(jq -r '(.components // []) | length' "$SBOM_OUT")
+    SBOM_VULN=$(jq -r '[(.vulnerabilities // [])[].affects[]?.ref] | unique | length' "$SBOM_OUT")
+    echo "  Saved: $SBOM_OUT  ($SBOM_TOTAL components, $SBOM_VULN with known vulnerabilities)"
+    emit_output "sbom" "$SBOM_OUT"
+    emit_output "sbom_components" "$SBOM_TOTAL"; emit_output "sbom_vulnerable" "$SBOM_VULN"
+  else
+    rm -f "$SBOM_OUT"   # --fail-with-body would leave the error JSON behind
+    echo "  Note: no SBOM for this scan (no supported dependency manifest found, or an older djini instance)."
+  fi
+fi
+
 # ── 6. download PDF report ───────────────────────────────────────────────────
 header "Report"
 OUTPUT="${OUTPUT:-${PROJECT_NAME}.pdf}"
@@ -449,6 +479,13 @@ if [[ -n "$SOURCE_SCAN" ]]; then
     fi
   fi
   rm -f "$FIXES_JSON"
+fi
+
+if [[ -n "$SBOM_TOTAL" ]]; then
+  summary "### Dependencies (SBOM)"
+  summary ""
+  summary "**$SBOM_TOTAL** component(s) · **$SBOM_VULN** with known vulnerabilities (OSV.dev) — listed above as MASWE-0044 findings. CycloneDX SBOM attached to this run as \`$(basename "$SBOM_OUT")\`."
+  summary ""
 fi
 
 DETAILS_URL="${BASE_URL}/dashboard/scans/${PROJECT_NAME}"
